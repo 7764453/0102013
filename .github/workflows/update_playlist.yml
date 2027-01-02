@@ -1,0 +1,107 @@
+name: Auto Update Playlist (Clean 1-Commit)
+
+on:
+  schedule:
+    - cron: '1 */1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fetch 3 Playlists, Combine and Extract Cookie
+        run: |
+          # OTT Navigator style User-Agent
+          UA="OTT Navigator/1.7.1.3 (Linux;Android 11) ExoPlayerLib/2.19.1"
+
+          # 1. Teeno URLs
+          URL1="https://eliteyashm3u.mehengipadegi.workers.dev"
+          URL2="https://ambani-ke-channels-tatti.masalathelka.workers.dev/playlist.m3u"
+          URL3=""
+
+          # 2. Fetch function (headers, redirects & compression ke sath)
+          fetch_m3u() {
+            local url="$1"
+            local out="$2"
+            curl -sL --compressed --max-time 30 \
+              -A "$UA" \
+              -H "Accept: */*" \
+              -H "Connection: keep-alive" \
+              "$url" -o "$out" || true
+
+            # Check karo ki valid M3U hai ya browser/HTML error
+            if [ ! -s "$out" ] || ! grep -qE "^#EXTM3U|#EXTINF" "$out"; then
+              echo "Warning: $url ne valid M3U nahi diya (browser error ya empty response). Skipping..."
+              rm -f "$out"
+            fi
+          }
+
+          fetch_m3u "$URL1" p1.m3u
+          fetch_m3u "$URL2" p2.m3u
+          fetch_m3u "$URL3" p3.m3u
+
+          # 3. Combine valid playlists
+          echo "#EXTM3U" > playlist.m3u
+
+          for file in p1.m3u p2.m3u p3.m3u; do
+            if [ -s "$file" ]; then
+              grep -v '^#EXTM3U' "$file" >> playlist.m3u || true
+              echo "" >> playlist.m3u
+            fi
+          done
+
+          # Temp files remove karo
+          rm -f p1.m3u p2.m3u p3.m3u
+
+          # 4. 'jiotvmblive' wali line ya uske aas-pass se cookie nikaalo
+          JIOTVMBLIVE_LINE=$(grep -m 1 "jiotvmblive" playlist.m3u || true)
+
+          EXTRACTED_COOKIE=""
+          if [ -n "$JIOTVMBLIVE_LINE" ]; then
+            EXTRACTED_COOKIE=$(echo "$JIOTVMBLIVE_LINE" | grep -o 'cookie=[^[:space:]"|]*' | head -n 1 | cut -d'=' -f2-)
+          fi
+
+          if [ -z "$EXTRACTED_COOKIE" ]; then
+            EXTRACTED_COOKIE=$(grep -A 5 "jiotvmblive" playlist.m3u | grep -o '__hdnea__=[^[:space:]"|]*' | head -n 1 || true)
+          fi
+
+          if [ -z "$EXTRACTED_COOKIE" ]; then
+            EXTRACTED_COOKIE="__hdnea__=not_found"
+          fi
+
+          CURRENT_TIME=$(date -u +'%H:%M %d-%m-%Y')
+
+          # 5. mbcookies.json file generate karo
+          cat << EOF > mbcookies.json
+          [
+            {
+              "last_updated": "$CURRENT_TIME"
+            },
+            {
+              "cookie": "$EXTRACTED_COOKIE"
+            }
+          ]
+          EOF
+
+          echo "playlist.m3u combined & mbcookies.json updated successfully!"
+
+      - name: Force Push Clean Commit
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          git checkout --orphan temp-branch-2
+          git add -A
+          git commit -m "Auto-update combined playlist and cookies [$(date -u +'%Y-%m-%d %H:%M:%S UTC')]"
+
+          git branch -D main || true
+          git branch -m main
+          git push -f origin main
